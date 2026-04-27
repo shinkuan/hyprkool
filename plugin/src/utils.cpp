@@ -1,5 +1,6 @@
 #include <toml++/toml.hpp>
 #include <filesystem>
+#include <iostream>
 
 #include "utils.hpp"
 

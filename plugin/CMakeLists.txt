@@ -15,6 +15,9 @@ if(CLANGD)
 endif()
 
 find_package(PkgConfig REQUIRED)
+# Query and print the Hyprland version we are building against.
+pkg_check_modules(HYPRLAND REQUIRED hyprland)
+message(STATUS "Building against Hyprland version: ${HYPRLAND_VERSION}")
 # pkg_check_modules(DEPS REQUIRED hyprland)
 pkg_check_modules(DEPS REQUIRED hyprland pixman-1 libdrm tomlplusplus)
 

@@ -5,6 +5,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <filesystem>
+#include <iostream>
 
 #include "utils.hpp"
 
@@ -205,9 +206,12 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
     // ALWAYS add this to your plugins. It will prevent random crashes coming
     // from mismatched header versions.
-    if (HASH != GIT_COMMIT_HASH) {
+    // if (HASH != GIT_COMMIT_HASH) {
+    if (HASH.find(GIT_COMMIT_HASH) == std::string::npos) {
         // throwing is allowed in init function
-        throw_err_notif("Mismatched headers! Can't proceed.");
+        std::string err = "Mismatched hyprland headers! Hash provided by hyprland: " + HASH +
+                          ", but plugin was built with hash: " + GIT_COMMIT_HASH + ".";
+        throw_err_notif(err);
     }
 
     sock_path = get_socket_path();
