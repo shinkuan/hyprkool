@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use hyprland::event_listener::AsyncEventListener;
-use hyprland::keyword::Keyword;
 use hyprland::shared::WorkspaceType;
 use serde::{Deserialize, Serialize};
 use tokio::io::BufWriter;
@@ -19,6 +18,7 @@ use tokio::sync::Mutex;
 use crate::command::Command;
 use crate::config::AnimationsConfig;
 use crate::config::Config;
+use crate::hypr;
 use crate::info::InfoCommandContext;
 use crate::info::KInfoEvent;
 use crate::state::State;
@@ -427,13 +427,9 @@ impl Animation {
 /// C++ plugin hook on `CDesktopAnimationManager::startAnimation`.
 pub async fn set_workspace_anim(anim: Animation) -> Result<()> {
     let cfg = anim_cfg();
-    let value = format!(
-        "workspaces, 1, {}, {}, {}",
-        cfg.speed,
-        cfg.curve,
-        anim.style(&cfg),
-    );
-    if let Err(e) = Keyword::set_async("animation", value).await {
+    let style = anim.style(&cfg);
+    if let Err(e) = hypr::set_workspaces_animation(true, cfg.speed, &cfg.curve, Some(&style)).await
+    {
         println!("could not set workspace animation: {:?}", e);
         return Err(anyhow!(e));
     }

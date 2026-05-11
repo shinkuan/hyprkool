@@ -11,6 +11,7 @@ use tokio::net::UnixStream;
 mod command;
 mod config;
 mod event;
+mod hypr;
 mod info;
 mod state;
 

@@ -64,11 +64,19 @@ The plugin is tested and compatible with the following versions of Hyprland. Whi
 | [v0.50.0](https://github.com/hyprwm/Hyprland/releases/tag/v0.50.0) | [v0.7.7](https://github.com/thrombe/hyprkool/releases/tag/0.7.7) |
 | [v0.50.1](https://github.com/hyprwm/Hyprland/releases/tag/v0.50.1) | [v0.8.0](https://github.com/thrombe/hyprkool/releases/tag/0.8.0), [v0.9.1](https://github.com/thrombe/hyprkool/releases/tag/0.9.1) |
 | [v0.51.0](https://github.com/hyprwm/Hyprland/releases/tag/v0.51.0) | [v0.9.2](https://github.com/thrombe/hyprkool/releases/tag/0.9.1) |
+| [v0.55.0](https://github.com/hyprwm/Hyprland/releases/tag/v0.55.0) | master |
 
 > Note: starting with the rewrite on `hyprland = "0.4.0-beta.3"`, the C++ plugin
 > is no longer required. The CLI/daemon talks to Hyprland purely over its IPC
 > sockets, so the version pin above only matters for users still loading the
 > legacy plugin.
+
+> Note: Hyprland v0.55.0 introduced a Lua-based config manager that breaks
+> the old `hyprctl dispatch` and `hyprctl keyword` IPC syntax. hyprkool now
+> probes at startup which config manager is active and emits Lua-form
+> dispatchers (`hl.dsp.focus({...})`) and Lua-form keywords
+> (`hl.animation({...})`, `hl.workspace_rule({...})`) when the Lua config
+> is in use, falling back to legacy syntax otherwise.
 
 # Installing Cli/Daemon
 <!-- enable when new version of hyprland-rs drops -->

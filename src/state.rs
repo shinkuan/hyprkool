@@ -6,12 +6,8 @@ use hyprland::data::FullscreenMode;
 use hyprland::data::Monitor;
 use hyprland::data::Monitors;
 use hyprland::data::Workspaces;
-use hyprland::dispatch::MonitorIdentifier;
-use hyprland::dispatch::WorkspaceIdentifierWithSpecial;
-use hyprland::keyword::Keyword;
 use hyprland::{
     data::{Client, Clients, CursorPosition},
-    dispatch::{Dispatch, DispatchType, WindowIdentifier},
     shared::{HyprData, HyprDataActiveOptional},
 };
 use tokio::sync::broadcast;
@@ -23,6 +19,7 @@ use crate::event::init_anim_cfg;
 use crate::event::set_workspace_anim;
 use crate::event::Animation;
 use crate::event::KEvent;
+use crate::hypr;
 use crate::info::ActivityStatus;
 use crate::info::KInfoEvent;
 use crate::info::MonitorStatus;
@@ -45,6 +42,10 @@ impl State {
         // Install the user's animation knobs (speed / curve / styles)
         // before anything else here calls `set_workspace_anim`.
         init_anim_cfg(config.animations.clone());
+
+        // Detect once whether Hyprland is using its Lua config manager so
+        // every dispatch below picks the right form.
+        hypr::init().await?;
 
         let m = Monitors::get_async().await?;
         let monitors = m
@@ -133,11 +134,7 @@ impl State {
         for y in (1..=self.config.workspaces.1).rev() {
             for x in (1..=self.config.workspaces.0).rev() {
                 let name = KWorkspace { x, y }.name(activity, false);
-                let _ = Keyword::set_async(
-                    "workspace",
-                    format!("name:{}, persistent:true", name),
-                )
-                .await;
+                let _ = hypr::add_persistent_workspace(&name).await;
             }
         }
 
@@ -167,22 +164,14 @@ impl State {
             .clone();
 
         // Silence the rapid switch chain.
-        let _ = Keyword::set_async("animation", "workspaces, 0, 1, default").await;
+        let _ = hypr::set_workspaces_animation(false, 1, "default", None).await;
 
         for name in needed {
-            let _ = Dispatch::call_async(DispatchType::Custom(
-                "workspace",
-                &format!("name:{}", name),
-            ))
-            .await;
+            let _ = hypr::create_workspace(&name).await;
         }
 
         // Return focus to where we started.
-        let _ = Dispatch::call_async(DispatchType::Custom(
-            "focusworkspaceoncurrentmonitor",
-            &format!("name:{}", saved),
-        ))
-        .await;
+        let _ = hypr::focus_workspace_by_name(&saved, true).await;
 
         // Restore the animation keyword to a sensible default. Most
         // callers (move_towards, cycle_activity, …) overwrite it with
@@ -316,12 +305,8 @@ impl State {
         }
 
         // focus the monitor that was focused before moving the other monitor to another ws
-        Dispatch::call_async(DispatchType::Custom(
-            "focusmonitor",
-            &self.focused_monitor_mut().monitor.name.to_string(),
-        ))
-        .await?;
-        Dispatch::call_async(DispatchType::MoveCursor(cursor.x, cursor.y)).await?;
+        hypr::focus_monitor(&self.focused_monitor_mut().monitor.name.to_string()).await?;
+        hypr::move_cursor(cursor.x, cursor.y).await?;
 
         Ok(())
     }
@@ -391,10 +376,7 @@ impl State {
             m.move_focused_window_to_raw(&name).await?;
         }
         _ = set_workspace_anim(Animation::Fade).await;
-        Dispatch::call_async(DispatchType::FocusMonitor(MonitorIdentifier::Name(
-            &m.monitor.name,
-        )))
-        .await?;
+        hypr::focus_monitor(&m.monitor.name).await?;
         Ok(())
     }
 
@@ -429,7 +411,7 @@ impl State {
             } => {
                 _ = set_workspace_anim(Animation::Fade).await;
                 if !move_window {
-                    Dispatch::call_async(DispatchType::ToggleSpecialWorkspace(Some(name))).await?;
+                    hypr::toggle_special_workspace(&name).await?;
                     return Ok(());
                 }
                 let window = Client::get_active_async()
@@ -456,19 +438,12 @@ impl State {
                             self.focused_monitor_mut()
                                 .move_focused_window_to_raw(&active_workspace)
                                 .await?;
-                            Dispatch::call_async(DispatchType::Custom(
-                                "focusworkspaceoncurrentmonitor",
-                                &active_workspace,
-                            ))
-                            .await?;
-                            Dispatch::call_async(DispatchType::FocusWindow(
-                                WindowIdentifier::Address(window.address),
-                            ))
-                            .await?;
+                            hypr::focus_workspace_by_name(&active_workspace, true).await?;
+                            hypr::focus_window_address(&window.address.to_string()).await?;
                         } else {
-                            Dispatch::call_async(DispatchType::MoveToWorkspaceSilent(
-                                WorkspaceIdentifierWithSpecial::Name(&active_workspace),
-                                None,
+                            hypr::move_window_to_workspace_silent(&format!(
+                                "name:{}",
+                                active_workspace
                             ))
                             .await?;
                         }
@@ -476,25 +451,13 @@ impl State {
                         self.focused_monitor_mut()
                             .move_focused_window_to_raw(&active_workspace)
                             .await?;
-                        Dispatch::call_async(DispatchType::Custom(
-                            "focusworkspaceoncurrentmonitor",
-                            &active_workspace,
-                        ))
-                        .await?;
-                        Dispatch::call_async(DispatchType::FocusWindow(WindowIdentifier::Address(
-                            window.address,
-                        )))
-                        .await?;
+                        hypr::focus_workspace_by_name(&active_workspace, true).await?;
+                        hypr::focus_window_address(&window.address.to_string()).await?;
                     }
                 } else {
-                    Dispatch::call_async(DispatchType::MoveToWorkspaceSilent(
-                        WorkspaceIdentifierWithSpecial::Special(Some(&name)),
-                        None,
-                    ))
-                    .await?;
+                    hypr::move_window_to_workspace_silent(&format!("special:{}", name)).await?;
                     if !silent {
-                        Dispatch::call_async(DispatchType::ToggleSpecialWorkspace(Some(name)))
-                            .await?;
+                        hypr::toggle_special_workspace(&name).await?;
                     }
                 };
             }
@@ -511,10 +474,7 @@ impl State {
                 let windows = Clients::get_async().await?;
                 for w in windows {
                     if w.address.to_string() == address {
-                        Dispatch::call_async(DispatchType::FocusWindow(WindowIdentifier::Address(
-                            w.address,
-                        )))
-                        .await?;
+                        hypr::focus_window_address(&w.address.to_string()).await?;
                     }
                 }
             }
@@ -556,10 +516,7 @@ impl State {
                     m.move_focused_window_to_raw(&m.monitor.active_workspace.name)
                         .await?;
                 }
-                Dispatch::call_async(DispatchType::FocusMonitor(MonitorIdentifier::Name(
-                    &m.monitor.name,
-                )))
-                .await?;
+                hypr::focus_monitor(&m.monitor.name).await?;
             }
             Command::SwapMonitorsActiveWorkspace {
                 monitor_1,
@@ -624,10 +581,7 @@ impl State {
                         .expect("won't get here if it's none");
                     m_1.move_to_raw(&ws2, false).await?;
 
-                    Dispatch::call_async(DispatchType::FocusMonitor(MonitorIdentifier::Name(
-                        &self.focused_monitor_mut().monitor.name,
-                    )))
-                    .await?;
+                    hypr::focus_monitor(&self.focused_monitor_mut().monitor.name).await?;
                 }
             }
             Command::SetNamedFocus { name } => {
@@ -705,11 +659,8 @@ impl State {
                         .min_by_key(|c| c.focus_history_id);
                     if let Some(w) = w {
                         let c = CursorPosition::get_async().await?;
-                        Dispatch::call_async(DispatchType::FocusWindow(WindowIdentifier::Address(
-                            w.address.clone(),
-                        )))
-                        .await?;
-                        Dispatch::call_async(DispatchType::MoveCursor(c.x, c.y)).await?;
+                        hypr::focus_window_address(&w.address.to_string()).await?;
+                        hypr::move_cursor(c.x, c.y).await?;
                     }
                 }
             }
@@ -829,7 +780,7 @@ impl State {
             self.ensure_activity_initialized(&a).await?;
             _ = set_workspace_anim(anim).await;
             self.focused_monitor_mut().move_to(a, new_ws, false).await?;
-            Dispatch::call_async(DispatchType::MoveCursor(c.x, c.y)).await?;
+            hypr::move_cursor(c.x, c.y).await?;
         }
         Ok(())
     }
@@ -962,24 +913,13 @@ impl KMonitor {
         _ = set_workspace_anim(Animation::Fade).await;
 
         if !self.monitor.focused {
-            Dispatch::call_async(DispatchType::Custom(
-                "focusmonitor",
-                &format!("{}", self.monitor.id),
-            ))
-            .await?;
+            hypr::focus_monitor(&self.monitor.id.to_string()).await?;
         }
 
         if self.monitor.active_workspace.name.ends_with(":overview") {
-            Dispatch::call_async(DispatchType::Custom(
-                "focusworkspaceoncurrentmonitor",
-                &format!("name:{}", ws.name(&a, false)),
-            ))
-            .await?;
+            hypr::focus_workspace_by_name(&ws.name(&a, false), true).await?;
         } else {
-            Dispatch::call_async(DispatchType::Workspace(
-                WorkspaceIdentifierWithSpecial::Name(&ws.name(&a, true)),
-            ))
-            .await?;
+            hypr::focus_workspace_overview(&ws.name(&a, true)).await?;
         }
 
         Ok(())
@@ -997,17 +937,9 @@ impl KMonitor {
         }
 
         if !self.monitor.focused {
-            Dispatch::call_async(DispatchType::Custom(
-                "focusmonitor",
-                &format!("{}", self.monitor.id),
-            ))
-            .await?;
+            hypr::focus_monitor(&self.monitor.id.to_string()).await?;
         }
-        Dispatch::call_async(DispatchType::Custom(
-            "focusworkspaceoncurrentmonitor",
-            &format!("name:{}", ws_name),
-        ))
-        .await?;
+        hypr::focus_workspace_by_name(ws_name, true).await?;
 
         Ok(())
     }
@@ -1029,26 +961,18 @@ impl KMonitor {
         }
 
         if !self.monitor.focused {
-            Dispatch::call_async(DispatchType::Custom(
-                "focusmonitor",
-                &format!("{}", self.monitor.id),
-            ))
-            .await?;
+            hypr::focus_monitor(&self.monitor.id.to_string()).await?;
         }
-        Dispatch::call_async(DispatchType::Custom(
-            "focusworkspaceoncurrentmonitor",
-            &format!("name:{}", new_ws.name(&activity, false)),
-        ))
-        .await?;
+        hypr::focus_workspace_by_name(&new_ws.name(&activity, false), true).await?;
 
         Ok(())
     }
 
     async fn move_focused_window_to(&self, activity: &str, ws: KWorkspace) -> Result<()> {
         if let Some(_window) = Client::get_active_async().await? {
-            Dispatch::call_async(DispatchType::MoveToWorkspaceSilent(
-                WorkspaceIdentifierWithSpecial::Name(&ws.name(activity, false)),
-                None,
+            hypr::move_window_to_workspace_silent(&format!(
+                "name:{}",
+                ws.name(activity, false)
             ))
             .await?;
         }
@@ -1058,11 +982,7 @@ impl KMonitor {
 
     async fn move_focused_window_to_raw(&self, ws: &str) -> Result<()> {
         if let Some(_window) = Client::get_active_async().await? {
-            Dispatch::call_async(DispatchType::MoveToWorkspaceSilent(
-                WorkspaceIdentifierWithSpecial::Name(ws),
-                None,
-            ))
-            .await?;
+            hypr::move_window_to_workspace_silent(&format!("name:{}", ws)).await?;
         }
 
         Ok(())
