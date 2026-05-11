@@ -58,6 +58,14 @@ pub enum KEvent {
     Submap {
         name: String,
     },
+    /// Hyprland just finished reloading its config (either via `hyprctl
+    /// reload` or auto-reload triggered by a watched conf file changing).
+    /// All runtime keyword rules — including the `persistent:true` rules
+    /// hyprkool registers for grid cells — get wiped, after which Hyprland
+    /// destroys any empty non-persistent workspaces. We use this signal to
+    /// re-register those rules and re-create destroyed cells before the
+    /// user notices.
+    ConfigReloaded,
 
     MonitorInfoRequested,
 }
@@ -155,6 +163,13 @@ impl KEventListener {
             let tx = tx.clone();
             Box::pin(async move {
                 _ = tx.send(KEvent::MonitorRemoved { name }).await;
+            })
+        });
+        let tx = _tx.clone();
+        el.add_config_reloaded_handler(move || {
+            let tx = tx.clone();
+            Box::pin(async move {
+                _ = tx.send(KEvent::ConfigReloaded).await;
             })
         });
         Ok(el)

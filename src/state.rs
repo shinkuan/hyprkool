@@ -195,6 +195,31 @@ impl State {
         Ok(())
     }
 
+    /// Called when Hyprland reloads its config. `hyprctl reload` (and the
+    /// auto-reload Hyprland triggers when any sourced conf file changes)
+    /// wipes every runtime `Keyword::set_async` we registered, including
+    /// the `persistent:true` rules that keep empty grid cells from being
+    /// destroyed. Right after the wipe, Hyprland sweeps every empty
+    /// workspace that no longer has a persistent rule — so by the time we
+    /// receive `configreloaded` over the IPC, some cells may already be
+    /// gone and the surviving cells are no longer persistent.
+    ///
+    /// We forget which activities we've initialized and re-run
+    /// `ensure_activity_initialized` for each, which re-registers the
+    /// persistent rules and re-creates whatever cells got destroyed. The
+    /// re-created cells will get fresh (more-negative) IDs that don't fit
+    /// the original sequence — that's a separate problem (sequence repair
+    /// requires moving windows out of the way). The point of this
+    /// handler is to stop the *bleeding*: future empties no longer get
+    /// silently destroyed during navigation.
+    async fn reapply_persistent_rules(&mut self) -> Result<()> {
+        let activities: Vec<String> = self.initialized_activities.drain().collect();
+        for a in activities {
+            self.ensure_activity_initialized(&a).await?;
+        }
+        Ok(())
+    }
+
     fn moved_ws(&self, ws: KWorkspace, wrap: bool, x: i32, y: i32) -> KWorkspace {
         if wrap {
             KWorkspace {
@@ -660,6 +685,9 @@ impl State {
                     self.move_monitor_to_valid_activity(name, false).await?;
                 }
             }
+            KEvent::ConfigReloaded => {
+                self.reapply_persistent_rules().await?;
+            }
             KEvent::MonitorChange { .. } => {
                 let clients = Clients::get_async().await?.into_iter().collect::<Vec<_>>();
                 tx.send(KInfoEvent::Monitors(self.gather_info(&clients)))?;
@@ -696,7 +724,8 @@ impl State {
             | KEvent::WindowClosed
             | KEvent::WorkspaceChange
             | KEvent::MonitorAdded { .. }
-            | KEvent::MonitorRemoved { .. } => {
+            | KEvent::MonitorRemoved { .. }
+            | KEvent::ConfigReloaded => {
                 let clients = Clients::get_async().await?.into_iter().collect::<Vec<_>>();
                 tx.send(KInfoEvent::Monitors(self.gather_info(&clients)))?;
             }
