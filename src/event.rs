@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use hyprland::event_listener::AsyncEventListener;
+use hyprland::keyword::Keyword;
 use hyprland::shared::WorkspaceType;
 use serde::{Deserialize, Serialize};
 use tokio::io::BufWriter;
@@ -15,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
 use crate::command::Command;
+use crate::config::AnimationsConfig;
 use crate::config::Config;
 use crate::info::InfoCommandContext;
 use crate::info::KInfoEvent;
@@ -122,7 +125,7 @@ impl KEventListener {
             })
         });
         let tx = _tx.clone();
-        el.add_window_closed_handler(move |_w| {
+        el.add_window_closed_handler(move |_addr| {
             let tx = tx.clone();
             Box::pin(async move {
                 _ = tx.send(KEvent::WindowClosed).await;
@@ -362,79 +365,62 @@ pub fn get_socket_path() -> Result<PathBuf> {
     sock_path.push("kool.sock");
     Ok(sock_path)
 }
-pub fn get_plugin_socket_path() -> Result<PathBuf> {
-    let mut sock_path = get_socket_dir()?;
-    sock_path.push("plugin.sock");
-    Ok(sock_path)
-}
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Animation {
-    None = 0,
-    Left = 1,
-    Right = 2,
-    Up = 3,
-    Down = 4,
-    Fade = 5,
+    None,
+    Left,
+    Right,
+    Up,
+    Down,
+    Fade,
 }
 
-// TODO: do all this plugin ipc properly
-pub async fn is_plugin_running() -> Result<bool> {
-    _send_plugin_event(Animation::None as _).await
+/// Process-wide animation config. Set once at daemon / CLI startup from
+/// the user's `[animations]` block in `hyprkool.toml`. `set_workspace_anim`
+/// reads from this; if it was never set (defensive only — we always init it
+/// in `State::new`), the built-in defaults are used.
+static ANIM_CFG: OnceLock<AnimationsConfig> = OnceLock::new();
+
+/// Install the user's animation config. Idempotent: only the first call
+/// in a process takes effect (later calls are silently ignored, which is
+/// fine because every code path reads the same `Config`).
+pub fn init_anim_cfg(cfg: AnimationsConfig) {
+    let _ = ANIM_CFG.set(cfg);
 }
 
-pub async fn set_workspace_anim(anim: Animation) -> Result<()> {
-    match _send_plugin_event(anim as _).await {
-        Ok(_) => {}
-        Err(err) => {
-            println!("could not set workspace animation: {:?}", err);
-            return Err(err);
+fn anim_cfg() -> AnimationsConfig {
+    ANIM_CFG.get().cloned().unwrap_or_default()
+}
+
+impl Animation {
+    /// Hyprland workspace animation style for this direction. Hyprland
+    /// decides forward/reverse from workspace ID order; this only picks
+    /// the *style*. Cell IDs are pre-arranged in reverse-row-major in
+    /// `ensure_activity_initialized` so `slide` / `slidevert` flow the
+    /// right visual way for a given grid direction.
+    fn style(self, cfg: &AnimationsConfig) -> String {
+        match self {
+            Animation::Left | Animation::Right => cfg.slide_style.clone(),
+            Animation::Up | Animation::Down => cfg.slidevert_style.clone(),
+            Animation::Fade | Animation::None => cfg.fade_style.clone(),
         }
+    }
+}
+
+/// Set the workspaces animation keyword via hyprctl. This replaces the previous
+/// C++ plugin hook on `CDesktopAnimationManager::startAnimation`.
+pub async fn set_workspace_anim(anim: Animation) -> Result<()> {
+    let cfg = anim_cfg();
+    let value = format!(
+        "workspaces, 1, {}, {}, {}",
+        cfg.speed,
+        cfg.curve,
+        anim.style(&cfg),
+    );
+    if let Err(e) = Keyword::set_async("animation", value).await {
+        println!("could not set workspace animation: {:?}", e);
+        return Err(anyhow!(e));
     }
     Ok(())
-}
-
-async fn _send_plugin_event(e: usize) -> Result<bool> {
-    let sock_path = get_plugin_socket_path()?;
-
-    if let Ok(sock) = UnixStream::connect(&sock_path).await {
-        let mut sock = BufWriter::new(sock);
-        sock.write_all(format!("{}", e).as_bytes()).await?;
-        sock.flush().await?;
-        sock.shutdown().await?;
-
-        let sleep = tokio::time::sleep(Duration::from_millis(300));
-        let mut sock = BufReader::new(sock);
-        let mut line = String::new();
-        tokio::select! {
-            res = sock.read_line(&mut line) => {
-                res?;
-                let command = match serde_json::from_str(&line) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        println!("{}", e);
-                        return Ok(false);
-                    }
-                };
-                match command {
-                    Message::IpcOk => {
-                        println!("Ok");
-                        return Ok(true);
-                    }
-                    Message::IpcErr(message) => {
-                        println!("{}", message);
-                        return Ok(false);
-                    }
-                    _ => {
-                        unreachable!();
-                    }
-                }
-            }
-            _ = sleep => {
-                println!("timeout. could not connect to hyprkool plugin");
-            }
-        }
-    }
-
-    Ok(false)
 }

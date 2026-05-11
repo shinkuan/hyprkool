@@ -62,6 +62,42 @@ impl Default for MouseConfig {
     }
 }
 
+/// User-tunable values for the workspace animation keyword that the
+/// daemon writes via `hyprctl keyword animation` before each switch.
+///
+/// Hyprland's animation keyword is:
+///     animation = NAME, ONOFF, SPEED, CURVE, STYLE
+/// Hyprkool always sets ONOFF=1; the rest comes from this struct plus
+/// the per-direction style picked by the move command.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnimationsConfig {
+    /// SPEED in deciseconds (Hyprland's unit). 4 = 0.4 s.
+    pub speed: u32,
+    /// Bezier curve name. "default" uses Hyprland's default curve.
+    pub curve: String,
+    /// Style for left/right grid moves. Default "slide".
+    /// Anything Hyprland accepts works: "slide", "slidefade",
+    /// "slidefade %50", etc.
+    pub slide_style: String,
+    /// Style for up/down grid moves. Default "slidevert".
+    pub slidevert_style: String,
+    /// Style for activity switches, named-focus jumps, special
+    /// workspace toggles, and wrap-around moves. Default "fade".
+    pub fade_style: String,
+}
+impl Default for AnimationsConfig {
+    fn default() -> Self {
+        Self {
+            speed: 4,
+            curve: "default".to_string(),
+            slide_style: "slide".to_string(),
+            slidevert_style: "slidevert".to_string(),
+            fade_style: "fade".to_string(),
+        }
+    }
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -70,6 +106,7 @@ pub struct Config {
     pub workspaces: (i32, i32),
     pub named_focii: HashMap<String, String>,
     pub daemon: DaemonConfig,
+    pub animations: AnimationsConfig,
 
     pub icon_theme: Option<String>,
     pub window_icon_try_min_size: Option<u16>,
@@ -81,6 +118,7 @@ impl Default for Config {
             workspaces: (2, 2),
             named_focii: Default::default(),
             daemon: Default::default(),
+            animations: Default::default(),
             icon_theme: None,
             window_icon_try_min_size: None,
         }

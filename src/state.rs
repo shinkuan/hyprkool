@@ -5,8 +5,10 @@ use anyhow::{anyhow, Context, Result};
 use hyprland::data::FullscreenMode;
 use hyprland::data::Monitor;
 use hyprland::data::Monitors;
+use hyprland::data::Workspaces;
 use hyprland::dispatch::MonitorIdentifier;
 use hyprland::dispatch::WorkspaceIdentifierWithSpecial;
+use hyprland::keyword::Keyword;
 use hyprland::{
     data::{Client, Clients, CursorPosition},
     dispatch::{Dispatch, DispatchType, WindowIdentifier},
@@ -17,6 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::command::Command;
 use crate::config::Config;
+use crate::event::init_anim_cfg;
 use crate::event::set_workspace_anim;
 use crate::event::Animation;
 use crate::event::KEvent;
@@ -31,10 +34,18 @@ pub struct State {
     pub config: Config,
     pub monitors: Vec<KMonitor>,
     pub harpoon_map: HashMap<String, String>,
+    /// Activities whose grid cells have already been pre-created in
+    /// row-major order this session, so workspace IDs are sequential and
+    /// Hyprland's slide direction matches the user's grid intent.
+    pub initialized_activities: HashSet<String>,
 }
 
 impl State {
     pub async fn new(config: Config) -> Result<Self> {
+        // Install the user's animation knobs (speed / curve / styles)
+        // before anything else here calls `set_workspace_anim`.
+        init_anim_cfg(config.animations.clone());
+
         let m = Monitors::get_async().await?;
         let monitors = m
             .into_iter()
@@ -45,7 +56,143 @@ impl State {
             config,
             monitors,
             harpoon_map: Default::default(),
+            initialized_activities: Default::default(),
         })
+    }
+
+    /// Pre-create every grid cell of `activity` (in row-major order) so
+    /// Hyprland assigns them sequential workspace IDs, and mark each cell
+    /// `persistent:true` so it survives empty+unfocused. Idempotent per
+    /// activity per daemon lifetime.
+    ///
+    /// Restart safety:
+    /// - Persistent rules and workspaces live in Hyprland's memory and
+    ///   outlive our daemon. After a daemon crash the cells are still
+    ///   there with their original IDs; on the new daemon's first call
+    ///   here the existing-set already covers every cell, `needed` is
+    ///   empty, and we no-op.
+    /// - If only some cells exist (e.g. a previous daemon crashed mid-
+    ///   init), Hyprland assigns IDs monotonically, so the missing cells
+    ///   we create get IDs strictly greater than every existing one.
+    ///   Within-activity row-major order is preserved.
+    /// - If the currently focused workspace is a cell of a *different*
+    ///   uninitialized known activity, we recurse into that activity
+    ///   first so its cell becomes persistent and our dispatches don't
+    ///   destroy it.
+    async fn ensure_activity_initialized(&mut self, activity: &str) -> Result<()> {
+        if self.initialized_activities.contains(activity) {
+            return Ok(());
+        }
+
+        // If the saved focus belongs to another uninitialized activity,
+        // initialize that one first. Otherwise our dispatch loop below
+        // would unfocus its cell, and a non-persistent named workspace
+        // gets auto-destroyed when empty+unfocused — the ID would be
+        // lost and we'd corrupt that activity's eventual ordering.
+        let current_ws_name = self
+            .focused_monitor_mut()
+            .monitor
+            .active_workspace
+            .name
+            .clone();
+        if let Some(cur_act) = KActivity::from_ws_name(&current_ws_name).map(|a| a.name) {
+            if cur_act != activity
+                && self.config.activities.iter().any(|a| a == &cur_act)
+                && !self.initialized_activities.contains(&cur_act)
+            {
+                // Bounded: the inner call sees the same focused workspace,
+                // whose activity matches its own target, so the recursion
+                // condition is false on the inner frame.
+                Box::pin(self.ensure_activity_initialized(&cur_act)).await?;
+            }
+        }
+
+        // Mark before doing work so events fired by our own dispatches
+        // (and any nested re-entry) see this activity as initialized.
+        self.initialized_activities.insert(activity.to_string());
+
+        // Persistent rule per cell. Without this, named workspaces are
+        // destroyed by Hyprland the moment they become empty+unfocused —
+        // which is exactly what happens to cell N as soon as we dispatch
+        // to cell N+1 — so the ID order we worked to establish would be
+        // wiped out before the loop finishes.
+        //
+        // Hyprland keyword rules are additive (each set_async appends a
+        // rule). A few hundred bytes per rule is negligible; the rules
+        // also persist across daemon restarts within the same Hyprland
+        // session, so the second daemon-start finds nothing new to do.
+        //
+        // The dispatch / persistent-rule order is REVERSE row-major:
+        // (nx, ny) first, (1, 1) last. Hyprland's slide direction is
+        // determined by `nLeft = (target_id > current_id)`, where
+        // `left=true` means the new workspace appears from the left (so
+        // the visual is a leftward swipe). With reverse-row-major, "move
+        // right" (x+1) corresponds to a *smaller* target ID → left=false
+        // → new appears from the right → visual right. Same logic for
+        // slidevert and the y axis.
+        for y in (1..=self.config.workspaces.1).rev() {
+            for x in (1..=self.config.workspaces.0).rev() {
+                let name = KWorkspace { x, y }.name(activity, false);
+                let _ = Keyword::set_async(
+                    "workspace",
+                    format!("name:{}, persistent:true", name),
+                )
+                .await;
+            }
+        }
+
+        let existing: HashSet<String> = match Workspaces::get_async().await {
+            Ok(ws) => ws.into_iter().map(|w| w.name).collect(),
+            Err(_) => HashSet::new(),
+        };
+
+        let mut needed: Vec<String> = Vec::new();
+        for y in (1..=self.config.workspaces.1).rev() {
+            for x in (1..=self.config.workspaces.0).rev() {
+                let name = KWorkspace { x, y }.name(activity, false);
+                if !existing.contains(&name) {
+                    needed.push(name);
+                }
+            }
+        }
+        if needed.is_empty() {
+            return Ok(());
+        }
+
+        let saved = self
+            .focused_monitor_mut()
+            .monitor
+            .active_workspace
+            .name
+            .clone();
+
+        // Silence the rapid switch chain.
+        let _ = Keyword::set_async("animation", "workspaces, 0, 1, default").await;
+
+        for name in needed {
+            let _ = Dispatch::call_async(DispatchType::Custom(
+                "workspace",
+                &format!("name:{}", name),
+            ))
+            .await;
+        }
+
+        // Return focus to where we started.
+        let _ = Dispatch::call_async(DispatchType::Custom(
+            "focusworkspaceoncurrentmonitor",
+            &format!("name:{}", saved),
+        ))
+        .await;
+
+        // Restore the animation keyword to a sensible default. Most
+        // callers (move_towards, cycle_activity, …) overwrite it with
+        // the desired direction immediately after this call returns —
+        // but daemon-startup `move_monitor_to_valid_activity` does not,
+        // so without this the user would be stuck with workspace
+        // animations off until their next hyprkool move.
+        let _ = set_workspace_anim(Animation::Fade).await;
+
+        Ok(())
     }
 
     fn moved_ws(&self, ws: KWorkspace, wrap: bool, x: i32, y: i32) -> KWorkspace {
@@ -120,6 +267,7 @@ impl State {
             }
         }
 
+        let mut chosen: Option<(String, KWorkspace)> = None;
         'outer: for a in self.config.activities.iter() {
             for y in 1..=self.config.workspaces.1 {
                 for x in 1..=self.config.workspaces.0 {
@@ -127,13 +275,17 @@ impl State {
                     if taken.contains(&ws.name(a, false)) {
                         continue;
                     }
-                    for m in self.monitors.iter_mut() {
-                        if m.monitor.name != name {
-                            continue;
-                        }
-                        m.move_to(a.into(), ws, move_window).await?;
-                        break 'outer;
-                    }
+                    chosen = Some((a.clone(), ws));
+                    break 'outer;
+                }
+            }
+        }
+        if let Some((a, ws)) = chosen {
+            self.ensure_activity_initialized(&a).await?;
+            for m in self.monitors.iter_mut() {
+                if m.monitor.name == name {
+                    m.move_to(a, ws, move_window).await?;
+                    break;
                 }
             }
         }
@@ -154,10 +306,21 @@ impl State {
             .focused_monitor_mut()
             .current()
             .context("not in a hyprkool workspace")?;
-        let ws = self.moved_ws(ws, cycle, x, y);
-        _ = KWorkspace::set_anim(x, y).await;
+        let new_ws = self.moved_ws(ws, cycle, x, y);
+
+        // Hyprland decides slide direction from workspace ID delta.
+        // If the move wrapped, the ID delta points the wrong way, so fall
+        // back to fade rather than playing a backwards slide.
+        let wrapped = cycle && (new_ws.x != ws.x + x || new_ws.y != ws.y + y);
+        if wrapped {
+            _ = set_workspace_anim(Animation::Fade).await;
+        } else {
+            _ = KWorkspace::set_anim(x, y).await;
+        }
+
+        self.ensure_activity_initialized(&a).await?;
         self.focused_monitor_mut()
-            .move_to(a, ws, move_window)
+            .move_to(a, new_ws, move_window)
             .await?;
         Ok(())
     }
@@ -177,6 +340,7 @@ impl State {
         } else {
             self.config.activities[0].clone()
         };
+        self.ensure_activity_initialized(&a).await?;
         self.focused_monitor_mut()
             .move_to_activity(a, move_window)
             .await?;
@@ -313,6 +477,7 @@ impl State {
                 self.focused_monitor_mut().toggle_overview().await?;
             }
             Command::SwitchToActivity { name, move_window } => {
+                self.ensure_activity_initialized(&name).await?;
                 self.focused_monitor_mut()
                     .move_to_activity(name, move_window)
                     .await?;
@@ -335,6 +500,7 @@ impl State {
                     .context("not in hyprkool activity")?;
                 let ws =
                     KWorkspace::from_ws_part_of_name(&name).context("invalid workspace name")?;
+                self.ensure_activity_initialized(&a).await?;
                 _ = set_workspace_anim(Animation::Fade).await;
                 self.focused_monitor_mut()
                     .move_to(a, ws, move_window)
@@ -343,6 +509,7 @@ impl State {
             Command::SwitchToWorkspace { name, move_window } => {
                 let a = KActivity::from_ws_name(&name).context("activity not found")?;
                 let ws = KWorkspace::from_ws_name(&name).context("workspace not found")?;
+                self.ensure_activity_initialized(&a.name).await?;
                 _ = set_workspace_anim(Animation::Fade).await;
                 self.focused_monitor_mut()
                     .move_to(a.name, ws, move_window)
@@ -462,6 +629,9 @@ impl State {
             Command::SwitchNamedFocus { name, move_window } => {
                 match self.harpoon_map.get(&name).cloned() {
                     Some(ws) => {
+                        if let Some(a) = KActivity::from_ws_name(&ws) {
+                            self.ensure_activity_initialized(&a.name).await?;
+                        }
                         _ = set_workspace_anim(Animation::Fade).await;
                         self.focused_monitor_mut()
                             .move_to_raw(&ws, move_window)
@@ -619,6 +789,15 @@ impl State {
 
         let new_ws = self.moved_ws(ws, true, x as _, y as _);
         if new_ws != ws {
+            // The cursor-edge move always uses cycle=true. Detect a wrap
+            // (target column/row jumped instead of incrementing) and fall
+            // back to fade — Hyprland's slide direction is ID-delta-based
+            // and would play backwards through the wrap.
+            let wrapped = new_ws.x as i64 != ws.x as i64 + x
+                || new_ws.y as i64 != ws.y as i64 + y;
+            let anim = if wrapped { Animation::Fade } else { anim };
+
+            self.ensure_activity_initialized(&a).await?;
             _ = set_workspace_anim(anim).await;
             self.focused_monitor_mut().move_to(a, new_ws, false).await?;
             Dispatch::call_async(DispatchType::MoveCursor(c.x, c.y)).await?;

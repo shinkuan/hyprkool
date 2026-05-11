@@ -13,15 +13,39 @@ Check out our [demo video](https://youtu.be/tim5r6Yo6TA) to see Hyprkool in acti
 - [harpoon](https://github.com/ThePrimeagen/harpoon) but for hyprland workspaces
 
 # Usage
-Hyprkool consists of two main components: a CLI + daemon written in Rust and a C++ plugin.
-The CLI and daemon collectively provide most of the functionality.
-Additionally, there's an optional C++ plugin that offers a couple of features.
-- Changing workspace animations based on movement direction.
+Hyprkool is a single Rust binary (CLI + optional daemon). The C++ plugin is no
+longer required — workspace animation switching is now handled entirely from the
+daemon by toggling the `animation` keyword via `hyprctl` (using
+[hyprland-rs](https://crates.io/crates/hyprland)).
 
-The daemon component of Hyprkool is also optional but required for certain features, including:
+Direction handling: Hyprland decides slide direction from workspace ID order,
+not from any direction hint. To make slide directions match the grid, the
+daemon **lazily pre-creates all cells of an activity in row-major order the
+first time you enter that activity** — so each activity's workspace IDs end up
+sequential, and `slide` / `slidevert` flow the right way. Pre-creation is done
+silently with workspace animations disabled; the cost is roughly **50–100 ms
+per activity, paid once**, and only for activities you actually visit.
+
+Each pre-created cell is also marked `persistent:true` (via Hyprland's
+`workspace` keyword rule) so it survives empty+unfocused. This is what makes
+the row-major dispatch loop actually preserve IDs — without persistence,
+Hyprland would auto-destroy each cell as soon as the next dispatch unfocused it
+— and it's also what makes a daemon crash safe: the persistent rules and the
+created workspaces live in Hyprland's own memory and outlive the daemon. After
+a crash + restart, the daemon's first call into an activity finds every cell
+already there with its original sequential IDs, sees nothing missing, and
+no-ops.
+
+Wrap-around moves (e.g. moving "left" from column 1 to column N) and
+diagonal cursor-edge corners always use `fade`, since ID delta can't represent
+a wrap.
+
+The daemon component of Hyprkool is optional but required for certain features, including:
 - Desktop switching when the cursor touches screen edges.
 - Remembering the last workspace per activity.
 - Harpoon for workspaces (named-focus)
+- Per-direction workspace slide animations (the keyword override only fires
+  while the daemon is running).
 
 # Version Compatibility
 The plugin is tested and compatible with the following versions of Hyprland. While the daemon and cli should work with any reasonably new version of Hyprland.
@@ -40,6 +64,11 @@ The plugin is tested and compatible with the following versions of Hyprland. Whi
 | [v0.50.0](https://github.com/hyprwm/Hyprland/releases/tag/v0.50.0) | [v0.7.7](https://github.com/thrombe/hyprkool/releases/tag/0.7.7) |
 | [v0.50.1](https://github.com/hyprwm/Hyprland/releases/tag/v0.50.1) | [v0.8.0](https://github.com/thrombe/hyprkool/releases/tag/0.8.0), [v0.9.1](https://github.com/thrombe/hyprkool/releases/tag/0.9.1) |
 | [v0.51.0](https://github.com/hyprwm/Hyprland/releases/tag/v0.51.0) | [v0.9.2](https://github.com/thrombe/hyprkool/releases/tag/0.9.1) |
+
+> Note: starting with the rewrite on `hyprland = "0.4.0-beta.3"`, the C++ plugin
+> is no longer required. The CLI/daemon talks to Hyprland purely over its IPC
+> sockets, so the version pin above only matters for users still loading the
+> legacy plugin.
 
 # Installing Cli/Daemon
 <!-- enable when new version of hyprland-rs drops -->
@@ -82,6 +111,11 @@ Else add the following to your nix flake
 ```
 
 ## Installing the Plugin
+The C++ plugin is no longer needed for any feature in this rewrite — the daemon
+sets the workspace animation style itself by writing the `animation` keyword
+through Hyprland's IPC. You can skip this whole section unless you specifically
+want the legacy plugin.
+
 ### using [hyprpm](https://wiki.hyprland.org/0.39.0/Plugins/Using-Plugins/#hyprpm)
 ```zsh
 hyprpm add https://github.com/thrombe/hyprkool
@@ -188,6 +222,19 @@ edge_width = 0
 
 # number of pixels to push cursor inside when it loops around
 edge_margin = 2
+
+[animations]
+# Hyprkool overwrites the workspaces `animation` keyword right before
+# every switch. These knobs control the keyword it writes:
+#   animation = workspaces, 1, <speed>, <curve>, <style>
+# Speed is in deciseconds (Hyprland's unit). 4 = 0.4 s.
+speed = 4
+curve = "default"
+# Per-direction style overrides. Anything Hyprland accepts as a workspaces
+# style works, including the percent-suffixed forms (e.g. "slidefade %50").
+slide_style = "slide"        # left / right grid moves
+slidevert_style = "slidevert" # up / down grid moves
+fade_style = "fade"          # activity switches, named-focus, wraps
 ```
 
 ## Hyprland config
@@ -196,9 +243,9 @@ edge_margin = 2
 animations {
   ...
 
-  # i recommend setting workspace animations to fade by default
-  # hyprkool plugin will set the animation to slide with appropriate
-  # direction when you switch between workspaces
+  # set a baseline workspace animation; the hyprkool daemon will override this
+  # at runtime (via `hyprctl keyword animation`) to `slide` / `slidevert` /
+  # `fade` depending on the kind of switch (horizontal / vertical / activity).
   animation = workspaces, 1, 2, default, fade
 }
 
@@ -249,10 +296,12 @@ bind = $mainMod SHIFT, 3, exec, hyprkool set-named-focus -n 3
 # - remembering the last focused workspace in an activity
 # - switch workspaces when mouse touches screen edges
 # - named focus
+# - directional workspace slide animations
 exec-once = hyprkool daemon -m
 
-# to load the plugin at startup: https://wiki.hyprland.org/0.39.0/Plugins/Using-Plugins/#hyprpm
-exec-once = hyprpm reload -n
+# the C++ plugin is no longer required for any feature, so this line
+# is no longer needed:
+# exec-once = hyprpm reload -n
 ```
 
 ## Troubleshooting
