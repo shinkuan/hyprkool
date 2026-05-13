@@ -142,7 +142,7 @@ pub async fn set_workspaces_animation(
             None => String::new(),
         };
         let code = format!(
-            "hl.animation({{ leaf = \"workspaces\", enabled = {}, speed = {}, curve = {}{} }})",
+            "hl.animation({{ leaf = \"workspaces\", enabled = {}, speed = {}, bezier = {}{} }})",
             enabled,
             speed,
             lua_str(curve),
